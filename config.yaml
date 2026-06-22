@@ -1,0 +1,32 @@
+ls_api:
+  appkey: "PSgH07QwUwatTS214FTT5xXa1hMQHHAdJa1k"
+  appsecretkey: "FP00CIE5rwIZw2sUPPuSiQqatCQZhkLG"
+  account_no: "00201708957"
+  account_pw: "341103"
+  user_id: "katomcan"  # HTS에서 발급받은 사용자 ID (필수: t1866 호출 시 사용)
+  rest_url: "https://openapi.ls-sec.co.kr:8080"
+  ws_url:   "wss://openapi.ls-sec.co.kr:9443/websocket"
+  is_mock: false
+
+telegram:
+  bot_token: "8469529402:AAFZoXXfd0diMQLAOIusD0UU-cwB1Ebpnt0"
+  chat_id: 8172173116
+  enabled: true
+
+schedule:
+  login_time: "08:00"
+  trade_start: "08:00"
+  trade_end:   "20:00"
+  force_liquidate: "20:05"
+
+strategy:
+  condition_index: 1
+  per_stock_amount: 200000
+  max_positions: 5
+  take_profit_pct: 3.0
+  stop_loss_pct: -2.0
+  trail_stop_pct: 1.5
+
+gui:
+  refresh_ms: 1000
+  theme: "dark"

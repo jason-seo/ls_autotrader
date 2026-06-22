@@ -1,0 +1,183 @@
+﻿# -*- coding: utf-8 -*-
+import json, time, asyncio
+import httpx, websockets
+from loguru import logger
+
+
+class LSOpenAPI:
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        self.rest = cfg["rest_url"]
+        self.ws_url = cfg["ws_url"]
+        self.appkey = cfg["appkey"]
+        self.appsecret = cfg["appsecretkey"]
+        self.token = None
+        self.token_exp = 0
+        self.account_no = cfg["account_no"]
+        self.account_pw = cfg["account_pw"]
+        self._client = httpx.AsyncClient(timeout=10.0)
+        self.ws = None
+        self._real_handlers = {}
+        self.connected = False
+
+    async def issue_token(self):
+        url = f"{self.rest}/oauth2/token"
+        data = {"grant_type": "client_credentials",
+                "appkey": self.appkey, "appsecretkey": self.appsecret,
+                "scope": "oob"}
+        headers = {"Content-Type": "application/x-www-form-urlencoded"}
+        r = await self._client.post(url, data=data, headers=headers)
+        r.raise_for_status()
+        j = r.json()
+        self.token = j["access_token"]
+        self.token_exp = time.time() + int(j.get("expires_in", 86400)) - 3600
+        logger.info("LS OAuth 토큰 발급 완료")
+        return self.token
+
+    async def ensure_token(self):
+        if not self.token or time.time() > self.token_exp:
+            await self.issue_token()
+
+    def _headers(self, tr_cd, tr_cont="N", tr_cont_key=""):
+        return {"content-type": "application/json; charset=utf-8",
+                "authorization": f"Bearer {self.token}",
+                "tr_cd": tr_cd, "tr_cont": tr_cont, "tr_cont_key": tr_cont_key}
+
+    async def call_tr(self, path, tr_cd, body):
+        await self.ensure_token()
+        url = f"{self.rest}{path}"
+        r = await self._client.post(url, headers=self._headers(tr_cd),
+                                    content=json.dumps(body))
+        if r.status_code != 200:
+            logger.error(f"TR {tr_cd} HTTP 오류: {r.status_code} {r.text}")
+            return {}
+        result = r.json()
+        logger.debug(f"[TR {tr_cd}] 응답 키: {list(result.keys())}")
+        return result
+
+    async def get_balance(self):
+        body = {"t0424InBlock": {"prcgb": "1", "chegb": "0", "dangb": "0",
+                                 "charge": "1", "cts_expcode": ""}}
+        return await self.call_tr("/stock/accno", "t0424", body)
+
+    async def get_price(self, code):
+        body = {"t1102InBlock": {"shcode": code}}
+        return await self.call_tr("/stock/market-data", "t1102", body)
+
+    async def list_conditions(self):
+        """LS증권은 HTS 사용자 조건식 REST 미지원 → 사전 스크리너 목록 반환"""
+        logger.info("[조건식] LS OpenAPI 스크리너 목록 반환 (HTS 조건식 REST 미지원)")
+        return {
+            "t1857OutBlock1": [
+                {"query_index": "1", "query_name": "거래량 급증 (t1471)"},
+                {"query_index": "2", "query_name": "상승률 상위 (t1410)"},
+                {"query_index": "3", "query_name": "신고가 (t1404)"},
+               
+            ]
+        }
+
+    async def run_condition(self, query_index):
+        """선택된 스크리너 실행 후 종목코드 리스트 반환"""
+        try:
+            idx = int(query_index)
+        except (TypeError, ValueError):
+            idx = 0
+
+        out = []
+        if idx == 1:
+            body = {"t1471InBlock": {"gubun1": "0", "jrjmok": "0", "sigm": "1",
+                                     "tonjrj": "0", "jc_num": "0"}}
+            res = await self.call_tr("/stock/market-data", "t1471", body)
+            logger.info(f"[t1471] 응답 미리보기: {json.dumps(res, ensure_ascii=False)[:500]}")
+            out = res.get("t1471OutBlock1", [])
+        elif idx == 2:
+            body = {"t1410InBlock": {"upcode": "001", "gubun1": "0", "gubun2": "0",
+                                     "gubun3": "0", "jc_num": "0"}}
+            res = await self.call_tr("/stock/market-data", "t1410", body)
+            logger.info(f"[t1410] 응답 미리보기: {json.dumps(res, ensure_ascii=False)[:500]}")
+            out = res.get("t1410OutBlock1", [])
+        elif idx == 3:
+            body = {"t1404InBlock": {"upcode": "001", "gubun1": "1",
+                                     "gubun2": "1", "jc_num": "0"}}
+            res = await self.call_tr("/stock/market-data", "t1404", body)
+            logger.info(f"[t1404] 응답 미리보기: {json.dumps(res, ensure_ascii=False)[:500]}")
+            out = res.get("t1404OutBlock1", [])
+        elif idx == 4:
+            body = {"t1463InBlock": {"upcode": "001", "gubun": "0", "jc_num": "0"}}
+            res = await self.call_tr("/stock/market-data", "t1463", body)
+            logger.info(f"[t1463] 응답 미리보기: {json.dumps(res, ensure_ascii=False)[:500]}")
+            out = res.get("t1463OutBlock1", [])
+        else:
+            logger.warning(f"알 수 없는 스크리너 index: {idx}")
+            return []
+
+        codes = []
+        for row in out:
+            code = row.get("shcode") or row.get("expcode") or row.get("code")
+            if code:
+                codes.append(code)
+        logger.info(f"스크리너[{idx}] 종목 {len(codes)}건 추출")
+        return codes
+
+    async def order_stock(self, code, qty, price, bns, ordprice_type="00"):
+        body = {"CSPAT00601InBlock1": {
+            "IsuNo": code, "OrdQty": qty, "OrdPrc": price,
+            "BnsTpCode": bns, "OrdprcPtnCode": ordprice_type,
+            "MgntrnCode": "000", "LoanDt": "", "OrdCndiTpCode": "0"}}
+        return await self.call_tr("/stock/order", "CSPAT00601", body)
+
+    async def buy(self, code, qty, price=0):
+        return await self.order_stock(code, qty, price, "2",
+                                       "03" if price == 0 else "00")
+
+    async def sell(self, code, qty, price=0):
+        return await self.order_stock(code, qty, price, "1",
+                                       "03" if price == 0 else "00")
+
+    async def ws_connect(self):
+        await self.ensure_token()
+        self.ws = await websockets.connect(self.ws_url, ping_interval=30)
+        self.connected = True
+        logger.info("WebSocket 연결 완료")
+
+    async def ws_subscribe(self, tr_cd, tr_key, on=True):
+        if self.ws is None:
+            logger.warning(f"[WS] 미연결 상태 - {tr_cd} {tr_key} 구독 스킵")
+            return
+        try:
+            msg = {
+                "header": {"token": self.token, "tr_type": "3" if on else "4"},
+                "body": {"tr_cd": tr_cd, "tr_key": tr_key}
+            }
+            await self.ws.send(json.dumps(msg))
+            logger.info(f"[WS] {tr_cd} {tr_key} 구독 {'ON' if on else 'OFF'}")
+        except Exception as e:
+            logger.warning(f"[WS] 구독 실패 {tr_cd} {tr_key}: {e}")
+
+    def on_real(self, tr_cd, callback):
+        self._real_handlers[tr_cd] = callback
+
+    async def ws_run(self):
+         if self.ws is None:
+        logger.warning("[WS] 미연결 — ws_run 종료")
+        return
+        while True:
+            try:
+                raw = await self.ws.recv()
+                data = json.loads(raw)
+                tr = data.get("header", {}).get("tr_cd")
+                if tr in self._real_handlers:
+                    await self._real_handlers[tr](data.get("body", {}))
+            except websockets.ConnectionClosed:
+                self.connected = False
+                logger.warning("WS 끊김 - 재연결 시도")
+                await asyncio.sleep(2)
+                await self.ws_connect()
+            except Exception as e:
+                logger.exception(f"WS 처리 오류: {e}")
+
+    async def close(self):
+        self.connected = False
+        if self.ws:
+            await self.ws.close()
+        await self._client.aclose()
